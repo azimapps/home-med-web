@@ -1,0 +1,24 @@
+[Unit]
+Description=home-med.uz website (Next.js)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/opt/home-med-web
+Environment=NODE_ENV=production
+# Same box as the API; skip the public round trip through nginx/TLS.
+Environment=API_BASE_URL=http://127.0.0.1:8090
+Environment=HOSTNAME=127.0.0.1
+Environment=PORT=3000
+# output: "standalone" build; `next start` does not support it.
+ExecStart=/usr/bin/node /opt/home-med-web/.next/standalone/server.js
+Restart=always
+RestartSec=3
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=home-med-web
+
+[Install]
+WantedBy=multi-user.target

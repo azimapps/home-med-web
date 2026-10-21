@@ -1,149 +1,169 @@
-#!/bin/bash
-# HomeMed — deploy Next.js (standalone) to GCE Ubuntu VM via gcloud SSH.
-# Mirrors the polimax tar+scp+ssh pattern, adapted for a Next.js Node runtime.
-set -e
+#!/usr/bin/env bash
+#
+# Deploy the home-med.uz website to the server. Run from your Mac:
+#
+#     bash deploy.sh              # sync code, build, restart the site
+#     bash deploy.sh --status     # change nothing, just report
+#     bash deploy.sh --logs       # tail the site journal
+#     bash deploy.sh --cert       # issue/renew the TLS cert (DNS must point here)
+#
+# Same box as the klinika API (api.rentoni.uz on :8090). Everything here is
+# namespaced to home-med-web: its own /opt dir, unit, port (3000) and vhost.
+#
+set -euo pipefail
 
-CONFIG_FILE="${CONFIG_FILE:-credentials/homemed-prod.txt}"
+SERVER_IP=45.130.148.130
+SERVER_USER=root
+APP_DIR=/opt/home-med-web
+APP_PORT=3000
+DOMAIN=home-med.uz
+SERVICE=home-med-web
+TMP_TAR=/tmp/home-med-web-deploy.tar.gz
 
-# Use the user's real gcloud config (~/.config/gcloud) by default.
-# Override CLOUDSDK_CONFIG only when running in a sandboxed env.
-if [[ -n "${CLOUDSDK_CONFIG:-}" ]]; then
-  mkdir -p "$CLOUDSDK_CONFIG"
+# Guard: rsync --delete is pointed at APP_DIR.
+case "$APP_DIR" in
+    */home-med-web) ;;
+    *) echo "REFUSING: APP_DIR ($APP_DIR) is not a home-med-web directory" >&2; exit 1 ;;
+esac
+
+say()  { printf '\n\033[1;36m=== %s\033[0m\n' "$*"; }
+ok()   { printf '  \033[0;32m✓\033[0m %s\n' "$*"; }
+die()  { printf '\n\033[0;31m✗ %s\033[0m\n' "$*" >&2; exit 1; }
+
+cd "$(dirname "$0")"
+
+MODE=sync
+case "${1:-}" in
+    --status) MODE=status ;;
+    --logs)   MODE=logs ;;
+    --cert)   MODE=cert ;;
+    "")       MODE=sync ;;
+    *)        die "unknown option: $1" ;;
+esac
+
+SSH_OPTS=(-o StrictHostKeyChecking=accept-new -o ConnectTimeout=15)
+SSH=(ssh "${SSH_OPTS[@]}")
+SCP=(scp "${SSH_OPTS[@]}")
+
+# Root password: .deploy-pass here, else the backend's (gitignored, never
+# packed). Without either, falls back to SSH key auth.
+if [[ -z "${SSHPASS:-}" ]]; then
+    for f in .deploy-pass ../klinika-backend/.deploy-pass; do
+        [[ -f $f ]] && { SSHPASS="$(<"$f")"; export SSHPASS; break; }
+    done
+fi
+if [[ -n "${SSHPASS:-}" ]]; then
+    command -v sshpass >/dev/null || die "sshpass not installed: brew install hudochenkov/sshpass/sshpass"
+    SSH=(sshpass -e ssh "${SSH_OPTS[@]}")
+    SCP=(sshpass -e scp "${SSH_OPTS[@]}")
 fi
 
-PROJECT="project-2bfaf81a-ba6b-4eae-9a2"
-VM="azamsoft-staging"
-ZONE="europe-west1-b"
-GCLOUD_ACCOUNT=""
-
-REMOTE_DIR="${REMOTE_DIR:-/opt/homemed}"
-APP_PORT="${APP_PORT:-3100}"
-APP_NAME="homemed"
-DOMAINS="${DOMAINS:-home-med.uz www.home-med.uz}"
-CERT_EMAIL="${CERT_EMAIL:-only.udemy01@gmail.com}"
-
-if [[ -f "$CONFIG_FILE" ]]; then
-  VM="$(sed -n 's/.*\*\*VM Name\*\*:[[:space:]]*//p;s/.*\*\*VM\*\*:[[:space:]]*//p' "$CONFIG_FILE" | head -n1 || true)"
-  ZONE="$(sed -n 's/.*\*\*Zone\*\*:[[:space:]]*//p' "$CONFIG_FILE" | head -n1 || true)"
-  PROJECT="$(sed -n 's/.*\*\*Project\*\*:[[:space:]]*//p' "$CONFIG_FILE" | head -n1 || true)"
-  GCLOUD_ACCOUNT="$(sed -n 's/.*\*\*Account\*\*:[[:space:]]*//p' "$CONFIG_FILE" | head -n1 || true)"
+# ── read-only modes ──────────────────────────────────────────────────────────
+if [[ $MODE == status ]]; then
+    say "home-med-web status"
+    "${SSH[@]}" "$SERVER_USER@$SERVER_IP" "systemctl is-active $SERVICE; curl -sS -m 5 -o /dev/null -w '  local: %{http_code}\n' http://127.0.0.1:$APP_PORT/"
+    curl -sS -m 10 -o /dev/null -w "  public: %{http_code}\n" "https://$DOMAIN/" || echo "  public: FAILED"
+    exit 0
 fi
 
-if [[ -z "$VM" || -z "$ZONE" || -z "$PROJECT" ]]; then
-  echo "Missing VM/Zone/Project. Check $CONFIG_FILE or set VM/ZONE/PROJECT env vars." >&2
-  exit 1
+if [[ $MODE == logs ]]; then
+    "${SSH[@]}" "$SERVER_USER@$SERVER_IP" "journalctl -u $SERVICE -n 80 --no-pager"
+    exit 0
 fi
 
-ACCOUNT_FLAGS=()
-if [[ -n "$GCLOUD_ACCOUNT" ]]; then
-  ACCOUNT_FLAGS+=(--account "$GCLOUD_ACCOUNT")
+if [[ $MODE == cert ]]; then
+    say "Issuing certificate for $DOMAIN + www.$DOMAIN"
+    # certonly --webroot, never --nginx, so certbot never rewrites vhosts.
+    # The HTTP vhost installed by a normal deploy already serves the challenge.
+    "${SSH[@]}" "$SERVER_USER@$SERVER_IP" \
+        "certbot certonly --webroot -w /var/www/html -d $DOMAIN -d www.$DOMAIN \
+         --non-interactive --agree-tos --register-unsafely-without-email --keep-until-expiring"
+    ok "certificate present — now run: bash deploy.sh"
+    exit 0
 fi
 
-GCFLAGS=(--zone "$ZONE" --project "$PROJECT" "${ACCOUNT_FLAGS[@]}")
+# ── pack ─────────────────────────────────────────────────────────────────────
+say "Packing"
+COPYFILE_DISABLE=1 tar --no-xattrs \
+    --exclude='.git' --exclude='node_modules' --exclude='.next' --exclude='out' \
+    --exclude='.env*' --exclude='.deploy-pass' --exclude='._*' --exclude='.DS_Store' \
+    --exclude='*.log' --exclude='*.tsbuildinfo' \
+    -czf "$TMP_TAR" .
+ok "$(du -h "$TMP_TAR" | cut -f1) archive"
 
-echo "▶ Building (Next.js standalone)..."
-if command -v yarn >/dev/null 2>&1 && [[ -f yarn.lock ]]; then
-  yarn build
-else
-  npm run build
+say "Uploading to $SERVER_IP"
+"${SSH[@]}" "$SERVER_USER@$SERVER_IP" "mkdir -p $APP_DIR"
+"${SCP[@]}" -q "$TMP_TAR" "$SERVER_USER@$SERVER_IP:$TMP_TAR"
+ok "code uploaded"
+
+# ── remote ───────────────────────────────────────────────────────────────────
+say "Deploying"
+"${SSH[@]}" "$SERVER_USER@$SERVER_IP" \
+    "APP_DIR=$APP_DIR APP_PORT=$APP_PORT DOMAIN=$DOMAIN SERVICE=$SERVICE TMP_TAR=$TMP_TAR bash -s" <<'REMOTE'
+set -euo pipefail
+STAGE=/tmp/home-med-web-stage
+case "$APP_DIR" in */home-med-web) ;; *) echo "refusing: bad APP_DIR"; exit 1 ;; esac
+
+# Next 16 needs Node >= 20.9; Ubuntu 24.04 ships 18.
+if ! node -v 2>/dev/null | grep -qE '^v(2[2-9]|[3-9][0-9])\.'; then
+    echo "  installing Node 22"
+    curl -fsSL https://deb.nodesource.com/setup_22.x | bash - >/dev/null
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq nodejs >/dev/null
 fi
+echo "  ✓ node $(node -v)"
 
-# Next.js standalone output ships server.js + a minimal node_modules subset.
-# Static assets and /public must be copied alongside it.
-echo "▶ Packaging standalone bundle..."
+rm -rf "$STAGE" && mkdir -p "$STAGE"
+tar -xzf "$TMP_TAR" -C "$STAGE"
+rsync -a --delete --exclude='node_modules' --exclude='.next' "$STAGE"/ "$APP_DIR"/
+rm -rf "$STAGE" "$TMP_TAR"
+echo "  ✓ code synced"
+
+cd "$APP_DIR"
+npm ci --no-audit --no-fund --loglevel=error
+# Build before restarting, so a broken build leaves the old site running.
+npm run build >/tmp/home-med-web-build.log 2>&1 || {
+    echo "  ✗ build failed — not restarting"; tail -30 /tmp/home-med-web-build.log; exit 1; }
+# output: "standalone" -- server.js does not serve .next/static or public
+# itself; they have to sit next to it.
 rm -rf .next/standalone/.next/static .next/standalone/public
 cp -R .next/static .next/standalone/.next/static
 [[ -d public ]] && cp -R public .next/standalone/public
+echo "  ✓ build ok"
 
-tar -czf /tmp/homemed-dist.tar.gz -C .next/standalone .
+cp deploy/${SERVICE}.service /etc/systemd/system/${SERVICE}.service
+systemctl daemon-reload
+systemctl enable --quiet ${SERVICE} 2>/dev/null || true
 
-echo "▶ Uploading to $VM..."
-gcloud compute scp /tmp/homemed-dist.tar.gz "$VM":~/homemed-dist.tar.gz "${GCFLAGS[@]}"
-
-echo "▶ Provisioning + deploying to $REMOTE_DIR ..."
-gcloud compute ssh "$VM" "${GCFLAGS[@]}" --command "bash -s" <<EOF
-set -e
-
-# --- Node 20, pm2, nginx (install only if missing) ---
-if ! command -v node >/dev/null || [ "\$(node -v | cut -dv -f2 | cut -d. -f1)" -lt 20 ]; then
-  curl -fsSL https://deb.nodesource.com/setup_20.x | sudo -E bash -
-  sudo apt-get install -y nodejs
+# HTTPS vhost once the cert exists; until then an HTTP vhost that serves the
+# site and the ACME challenge, so `deploy.sh --cert` can run.
+mkdir -p /var/www/html
+if [[ -d /etc/letsencrypt/live/${DOMAIN} ]]; then
+    cp deploy/${DOMAIN}.conf /etc/nginx/sites-available/${DOMAIN}.conf
+    rm -f /etc/nginx/sites-enabled/${DOMAIN}.http.conf
+    ln -sf /etc/nginx/sites-available/${DOMAIN}.conf /etc/nginx/sites-enabled/${DOMAIN}.conf
+else
+    cp deploy/${DOMAIN}.http.conf /etc/nginx/sites-available/${DOMAIN}.http.conf
+    ln -sf /etc/nginx/sites-available/${DOMAIN}.http.conf /etc/nginx/sites-enabled/${DOMAIN}.http.conf
+    echo "  ! no cert for ${DOMAIN} yet — HTTP only; point DNS here, then: bash deploy.sh --cert"
 fi
-command -v pm2   >/dev/null || sudo npm install -g pm2
-command -v nginx >/dev/null || { sudo apt-get update -y && sudo apt-get install -y nginx; }
+nginx -t >/dev/null 2>&1 && systemctl reload nginx && echo "  ✓ nginx vhost installed + reloaded" \
+    || { echo "  ✗ nginx config test FAILED — not reloading"; nginx -t; exit 1; }
 
-# --- Extract bundle ---
-sudo mkdir -p $REMOTE_DIR
-sudo rm -rf $REMOTE_DIR/*
-sudo tar -xzf ~/homemed-dist.tar.gz -C $REMOTE_DIR/
-sudo chown -R \$USER:\$USER $REMOTE_DIR
+install -m 755 deploy/certbot-home-med-reload.sh \
+    /etc/letsencrypt/renewal-hooks/deploy/home-med-reload-nginx.sh
 
-# --- pm2 ecosystem ---
-cat > $REMOTE_DIR/ecosystem.config.js <<PM2
-module.exports = {
-  apps: [{
-    name: '$APP_NAME',
-    script: 'server.js',
-    cwd: '$REMOTE_DIR',
-    env: { NODE_ENV: 'production', PORT: '$APP_PORT', HOSTNAME: '127.0.0.1' },
-    max_memory_restart: '700M',
-  }],
-};
-PM2
+systemctl restart ${SERVICE}
+for i in $(seq 1 30); do
+    if curl -fsS -m 2 -o /dev/null "http://127.0.0.1:${APP_PORT}/" 2>/dev/null; then
+        echo "  ✓ site up (${i}s)"; break
+    fi
+    if ! systemctl is-active --quiet ${SERVICE}; then
+        journalctl -u ${SERVICE} -n 40 --no-pager; exit 1
+    fi
+    [[ $i -eq 30 ]] && { echo "  ✗ timed out"; journalctl -u ${SERVICE} -n 40 --no-pager; exit 1; }
+    sleep 1
+done
+REMOTE
 
-pm2 startOrReload $REMOTE_DIR/ecosystem.config.js
-pm2 save
-sudo env PATH=\$PATH:/usr/bin pm2 startup systemd -u \$USER --hp /home/\$USER >/dev/null || true
-
-# --- nginx vhost for $DOMAINS -> :$APP_PORT (idempotent, no default_server) ---
-sudo tee /etc/nginx/sites-available/$APP_NAME >/dev/null <<NGINX
-server {
-  listen 80;
-  listen [::]:80;
-  server_name $DOMAINS;
-  client_max_body_size 10m;
-
-  location / {
-    proxy_pass http://127.0.0.1:$APP_PORT;
-    proxy_http_version 1.1;
-    proxy_set_header Upgrade \\\$http_upgrade;
-    proxy_set_header Connection 'upgrade';
-    proxy_set_header Host \\\$host;
-    proxy_set_header X-Real-IP \\\$remote_addr;
-    proxy_set_header X-Forwarded-For \\\$proxy_add_x_forwarded_for;
-    proxy_set_header X-Forwarded-Proto \\\$scheme;
-    proxy_cache_bypass \\\$http_upgrade;
-  }
-}
-NGINX
-sudo ln -sf /etc/nginx/sites-available/$APP_NAME /etc/nginx/sites-enabled/$APP_NAME
-sudo nginx -t
-sudo systemctl reload nginx
-
-# --- TLS via Certbot (issue once, renews via cron) ---
-if ! command -v certbot >/dev/null; then
-  sudo apt-get install -y certbot python3-certbot-nginx
-fi
-DOMAIN_FLAGS=""
-for d in $DOMAINS; do DOMAIN_FLAGS="\$DOMAIN_FLAGS -d \$d"; done
-# --keep-until-expiring skips re-issuing a still-valid cert; safe to run every deploy.
-sudo certbot --nginx --non-interactive --agree-tos --email "$CERT_EMAIL" \\
-  --redirect --keep-until-expiring \$DOMAIN_FLAGS || true
-
-rm ~/homemed-dist.tar.gz
-EOF
-
-# --- firewall :80/:443 (idempotent; VM presumed to already serve other vhosts) ---
-gcloud compute firewall-rules describe allow-http-$APP_NAME --project "$PROJECT" "${ACCOUNT_FLAGS[@]}" >/dev/null 2>&1 || \
-  gcloud compute firewall-rules create allow-http-$APP_NAME \
-    --project "$PROJECT" "${ACCOUNT_FLAGS[@]}" \
-    --network=default --action=ALLOW --rules=tcp:80,tcp:443 \
-    --direction=INGRESS --source-ranges=0.0.0.0/0 \
-    --target-tags=http-server >/dev/null
-gcloud compute instances add-tags "$VM" "${GCFLAGS[@]}" --tags=http-server >/dev/null 2>&1 || true
-
-rm -f /tmp/homemed-dist.tar.gz
-
-EXT_IP=$(gcloud compute instances describe "$VM" "${GCFLAGS[@]}" \
-  --format='get(networkInterfaces[0].accessConfigs[0].natIP)' 2>/dev/null || true)
-echo "✓ Done — http://${EXT_IP:-<external-ip>}"
+rm -f "$TMP_TAR"
+say "Done"
