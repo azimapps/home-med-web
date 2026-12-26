@@ -73,7 +73,7 @@ export default function Footer() {
           </span>
           <span style={{ display: "flex", gap: 20 }}>
             <a href="#">{t("footer.privacy")}</a>
-            <a href="#">{t("footer.terms")}</a>
+            <a href="/oferta">{t("footer.terms")}</a>
           </span>
         </div>
       </div>

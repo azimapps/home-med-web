@@ -368,7 +368,7 @@ const translations: Record<string, Record<Lang, string>> = {
   "footer.pages": { uz: "Sahifalar", ru: "Страницы", en: "Pages" },
   "footer.info": { uz: "Ma'lumot", ru: "Информация", en: "Information" },
   "footer.contactUs": { uz: "Bog'lanish", ru: "Связаться", en: "Contact" },
-  "footer.terms": { uz: "Foydalanish shartlari", ru: "Условия использования", en: "Terms of use" },
+  "footer.terms": { uz: "Ommaviy oferta", ru: "Публичная оферта", en: "Public offer" },
   "footer.privacy": { uz: "Maxfiylik siyosati", ru: "Политика конфиденциальности", en: "Privacy policy" },
   "footer.about": { uz: "Biz haqimizda", ru: "О нас", en: "About us" },
   "footer.copyright": {
