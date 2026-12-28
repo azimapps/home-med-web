@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 
 // On the server this is http://127.0.0.1:8090 (same box as the API).
-const BASE_URL = process.env.API_BASE_URL ?? "https://api.rentoni.uz";
+const BASE_URL = process.env.API_BASE_URL ?? "https://api.home-med.uz";
 
 export async function GET(request: NextRequest) {
   const path = request.nextUrl.searchParams.get("path");
