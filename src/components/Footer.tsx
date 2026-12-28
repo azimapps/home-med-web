@@ -72,7 +72,7 @@ export default function Footer() {
             © 2026 HomeMed. <span>{t("footer.rights")}</span>
           </span>
           <span style={{ display: "flex", gap: 20 }}>
-            <a href="#">{t("footer.privacy")}</a>
+            <a href="/privacy">{t("footer.privacy")}</a>
             <a href="/oferta">{t("footer.terms")}</a>
           </span>
         </div>
